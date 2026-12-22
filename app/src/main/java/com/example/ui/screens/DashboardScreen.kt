@@ -75,6 +75,10 @@ import com.example.ui.theme.CyberOutline
 import com.example.ui.theme.CyberSurfaceHigh
 import com.example.ui.theme.CyberTextMuted
 import com.example.ui.theme.CyberTextSecondary
+import com.example.update.ReleaseUpdateInfo
+import com.example.update.UpdateUiState
+import androidx.compose.material.icons.rounded.SystemUpdate
+import androidx.compose.material3.LinearProgressIndicator
 
 @Composable
 fun DashboardScreen(
@@ -94,10 +98,14 @@ fun DashboardScreen(
     recentLogs: List<TrafficLogEntity>,
     activeThreat: ActivePendingThreat?,
     settings: MonitorSettings,
+    updateState: UpdateUiState,
     onToggleVpn: () -> Unit,
     onToggleOverlay: () -> Unit,
     onRequestUsagePermission: () -> Unit,
     onResolveThreat: (ActivePendingThreat, Boolean) -> Unit,
+    onDownloadUpdate: (ReleaseUpdateInfo) -> Unit,
+    onInstallUpdate: (java.io.File) -> Unit,
+    onOpenReleasePage: (String) -> Unit,
     onOpenAppsTab: () -> Unit,
     onOpenTrafficTab: () -> Unit,
     onOpenAppDetail: (AppTrafficInfo) -> Unit,
@@ -153,6 +161,107 @@ fun DashboardScreen(
                         )
                     }
                 }
+            }
+
+            // Instant GitHub Update Banner
+            when (updateState) {
+                is UpdateUiState.UpdateAvailable -> item {
+                    val info = updateState.info
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("dashboard_update_banner"),
+                        shape = RoundedCornerShape(16.dp),
+                        color = CyberEmeraldDark.copy(alpha = 0.7f),
+                        border = BorderStroke(1.dp, CyberCyan),
+                    ) {
+                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Rounded.SystemUpdate, contentDescription = null, tint = CyberCyan, modifier = Modifier.size(20.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = if (info.isCommitOnlyNotice) "Push Baru di GitHub (${info.versionTag})" else "Pembaruan Tersedia (${info.versionTag})",
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = CyberCyan,
+                                )
+                            }
+                            Text(
+                                text = info.title,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onBackground,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (info.apkDownloadUrl != null) {
+                                Button(
+                                    onClick = { onDownloadUpdate(info) },
+                                    colors = ButtonDefaults.buttonColors(containerColor = CyberCyan),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text("Unduh & Perbarui Sekarang", fontWeight = FontWeight.Bold)
+                                }
+                            } else {
+                                OutlinedButton(
+                                    onClick = { onOpenReleasePage(info.htmlUrl) },
+                                    border = BorderStroke(1.dp, CyberCyan),
+                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = CyberCyan),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text("Lihat Perubahan di GitHub")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                is UpdateUiState.Downloading -> item {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        border = BorderStroke(1.dp, CyberCyan.copy(alpha = 0.6f)),
+                    ) {
+                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = "Mengunduh Netra ${updateState.info.versionTag}... (${(updateState.progress * 100).toInt()}%)",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = CyberCyan,
+                            )
+                            LinearProgressIndicator(
+                                progress = { updateState.progress },
+                                color = CyberCyan,
+                                trackColor = CyberOutline,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    }
+                }
+
+                is UpdateUiState.ReadyToInstall -> item {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(16.dp),
+                        color = CyberEmeraldDark,
+                        border = BorderStroke(1.5.dp, CyberEmerald),
+                    ) {
+                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = "APK ${updateState.info.versionTag} Siap Dipasang!",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                color = CyberEmerald,
+                            )
+                            Button(
+                                onClick = { onInstallUpdate(updateState.apkFile) },
+                                colors = ButtonDefaults.buttonColors(containerColor = CyberEmerald),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text("Pasang Pembaruan Sekarang", fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
+
+                else -> Unit
             }
 
             // Instant Active Threat Alert Banner

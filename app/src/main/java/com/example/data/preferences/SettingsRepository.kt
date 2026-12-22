@@ -33,6 +33,11 @@ class SettingsRepository(private val context: Context) {
         val OVERLAY_COMPACT = booleanPreferencesKey("overlay_compact")
         val OVERLAY_ENABLED = booleanPreferencesKey("overlay_enabled")
         val AUTO_START_OVERLAY = booleanPreferencesKey("auto_start_overlay")
+        val AUTO_CHECK_UPDATES = booleanPreferencesKey("auto_check_updates")
+        val AUTO_DOWNLOAD_UPDATES = booleanPreferencesKey("auto_download_updates")
+        val GITHUB_REPO = stringPreferencesKey("github_repo")
+        val LAST_UPDATE_CHECK_MS = androidx.datastore.preferences.core.longPreferencesKey("last_update_check_ms")
+        val LAST_KNOWN_COMMIT_SHA = stringPreferencesKey("last_known_commit_sha")
     }
 
     val settingsFlow: Flow<MonitorSettings> = context.monitorDataStore.data.map { prefs ->
@@ -52,6 +57,11 @@ class SettingsRepository(private val context: Context) {
             overlayCompact = prefs[Keys.OVERLAY_COMPACT] ?: false,
             overlayEnabled = prefs[Keys.OVERLAY_ENABLED] ?: false,
             autoStartOverlayWithVpn = prefs[Keys.AUTO_START_OVERLAY] ?: false,
+            autoCheckUpdates = prefs[Keys.AUTO_CHECK_UPDATES] ?: true,
+            autoDownloadUpdates = prefs[Keys.AUTO_DOWNLOAD_UPDATES] ?: false,
+            githubRepo = prefs[Keys.GITHUB_REPO] ?: "malesngonten/Netra",
+            lastUpdateCheckMs = prefs[Keys.LAST_UPDATE_CHECK_MS] ?: 0L,
+            lastKnownCommitSha = prefs[Keys.LAST_KNOWN_COMMIT_SHA] ?: "",
         )
     }
 
@@ -97,5 +107,21 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setAutoStartOverlay(enabled: Boolean) {
         context.monitorDataStore.edit { it[Keys.AUTO_START_OVERLAY] = enabled }
+    }
+
+    suspend fun setAutoCheckUpdates(enabled: Boolean) {
+        context.monitorDataStore.edit { it[Keys.AUTO_CHECK_UPDATES] = enabled }
+    }
+
+    suspend fun setAutoDownloadUpdates(enabled: Boolean) {
+        context.monitorDataStore.edit { it[Keys.AUTO_DOWNLOAD_UPDATES] = enabled }
+    }
+
+    suspend fun setLastUpdateCheck(timestampMs: Long) {
+        context.monitorDataStore.edit { it[Keys.LAST_UPDATE_CHECK_MS] = timestampMs }
+    }
+
+    suspend fun setLastKnownCommitSha(sha: String) {
+        context.monitorDataStore.edit { it[Keys.LAST_KNOWN_COMMIT_SHA] = sha }
     }
 }

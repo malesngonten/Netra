@@ -14,9 +14,15 @@ import com.example.data.model.RuleAction
 import com.example.data.model.RuleTargetType
 import com.example.data.model.SensitivityLevel
 import com.example.data.model.SpeedSample
+import com.example.update.ReleaseUpdateInfo
+import com.example.update.UpdateCheckResult
+import com.example.update.UpdateUiState
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -25,6 +31,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as WaspadaNetApp
     private val repo = app.telemetryRepository
     private val settingsRepo = app.settingsRepository
+    private val updateManager = app.updateManager
+    private val alertManager = app.alertManager
+
+    private val _updateState = MutableStateFlow<UpdateUiState>(UpdateUiState.Idle)
+    val updateState: StateFlow<UpdateUiState> = _updateState.asStateFlow()
 
     val isVpnRunning: StateFlow<Boolean> = repo.isVpnRunning
     val isOverlayRunning: StateFlow<Boolean> = repo.isOverlayRunning
@@ -157,4 +168,98 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setOverlayOpacity(opacity: Float) = viewModelScope.launch { settingsRepo.setOverlayOpacity(opacity) }
     fun setOverlayCompact(compact: Boolean) = viewModelScope.launch { settingsRepo.setOverlayCompact(compact) }
     fun setAutoStartOverlay(enabled: Boolean) = viewModelScope.launch { settingsRepo.setAutoStartOverlay(enabled) }
+    fun setAutoCheckUpdates(enabled: Boolean) = viewModelScope.launch { settingsRepo.setAutoCheckUpdates(enabled) }
+    fun setAutoDownloadUpdates(enabled: Boolean) = viewModelScope.launch { settingsRepo.setAutoDownloadUpdates(enabled) }
+
+    fun canRequestPackageInstalls(): Boolean = updateManager.canRequestPackageInstalls()
+    fun buildInstallPermissionIntent() = updateManager.buildInstallPermissionIntent()
+
+    fun autoCheckUpdatesOnLaunch() {
+        viewModelScope.launch {
+            val current = settingsRepo.settingsFlow.first()
+            if (!current.autoCheckUpdates) return@launch
+            checkForUpdates(manual = false)
+        }
+    }
+
+    fun checkForUpdates(manual: Boolean = true) {
+        if (_updateState.value is UpdateUiState.Checking || _updateState.value is UpdateUiState.Downloading) return
+        viewModelScope.launch {
+            val current = settingsRepo.settingsFlow.first()
+            _updateState.value = UpdateUiState.Checking
+            when (val result = updateManager.checkForUpdates(
+                repo = current.githubRepo,
+                lastKnownCommitSha = current.lastKnownCommitSha,
+            )) {
+                is UpdateCheckResult.Available -> {
+                    val info = result.info
+                    settingsRepo.setLastUpdateCheck(System.currentTimeMillis())
+                    if (info.commitSha.isNotBlank()) {
+                        settingsRepo.setLastKnownCommitSha(info.commitSha)
+                    }
+                    _updateState.value = UpdateUiState.UpdateAvailable(info)
+                    if (!manual && current.instantAlertNotifications) {
+                        alertManager.sendUpdateAvailableNotification(info.versionTag, info.title)
+                    }
+                    if (current.autoDownloadUpdates && info.apkDownloadUrl != null) {
+                        downloadAndPrepareUpdate(info)
+                    }
+                }
+
+                is UpdateCheckResult.UpToDate -> {
+                    val now = System.currentTimeMillis()
+                    settingsRepo.setLastUpdateCheck(now)
+                    if (result.latestCommitSha.isNotBlank()) {
+                        settingsRepo.setLastKnownCommitSha(result.latestCommitSha)
+                    }
+                    _updateState.value = UpdateUiState.UpToDate(
+                        currentVersion = result.currentVersion,
+                        checkedAtMs = now,
+                        latestCommitSha = result.latestCommitSha,
+                    )
+                }
+
+                is UpdateCheckResult.Error -> {
+                    if (manual) {
+                        _updateState.value = UpdateUiState.Error(result.message)
+                    } else {
+                        _updateState.value = UpdateUiState.Idle
+                    }
+                }
+            }
+        }
+    }
+
+    fun downloadAndPrepareUpdate(info: ReleaseUpdateInfo) {
+        if (info.apkDownloadUrl == null) return
+        viewModelScope.launch {
+            _updateState.value = UpdateUiState.Downloading(info, 0f, 0L, info.apkSizeBytes)
+            val result = updateManager.downloadApk(info) { progress, downloaded, total ->
+                _updateState.value = UpdateUiState.Downloading(info, progress, downloaded, total)
+            }
+            result.onSuccess { file ->
+                _updateState.value = UpdateUiState.ReadyToInstall(info, file)
+            }.onFailure { err ->
+                _updateState.value = UpdateUiState.Error(
+                    err.localizedMessage ?: "Gagal mengunduh file pembaruan APK."
+                )
+            }
+        }
+    }
+
+    fun installDownloadedUpdate(apkFile: java.io.File): Boolean {
+        if (!updateManager.canRequestPackageInstalls()) {
+            return false
+        }
+        updateManager.launchApkInstaller(apkFile).onFailure { err ->
+            _updateState.value = UpdateUiState.Error(
+                err.localizedMessage ?: "Tidak dapat membuka pemasang APK."
+            )
+        }
+        return true
+    }
+
+    fun dismissUpdateBanner() {
+        _updateState.value = UpdateUiState.Idle
+    }
 }

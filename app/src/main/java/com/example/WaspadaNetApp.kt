@@ -20,6 +20,9 @@ class WaspadaNetApp : Application() {
     lateinit var alertManager: ThreatAlertManager
         private set
 
+    lateinit var updateManager: com.example.update.GitHubUpdateManager
+        private set
+
     override fun onCreate() {
         super.onCreate()
         database = AppDatabase.getInstance(this)
@@ -27,5 +30,6 @@ class WaspadaNetApp : Application() {
         telemetryRepository = LiveTelemetryRepository(this, database, settingsRepository)
         alertManager = ThreatAlertManager(this)
         alertManager.ensureChannels()
+        updateManager = com.example.update.GitHubUpdateManager(this)
     }
 }

@@ -72,6 +72,12 @@ import com.example.ui.theme.CyberOutline
 import com.example.ui.theme.CyberSurfaceHigh
 import com.example.ui.theme.CyberTextMuted
 import com.example.ui.theme.CyberTextSecondary
+import com.example.update.ReleaseUpdateInfo
+import com.example.update.UpdateUiState
+import com.example.BuildConfig
+import com.example.network.NetworkFormatters
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material.icons.rounded.SystemUpdate
 import kotlin.math.roundToInt
 
 @Composable
@@ -81,6 +87,8 @@ fun SettingsScreen(
     hasOverlayPermission: Boolean,
     hasUsagePermission: Boolean,
     hasNotificationPermission: Boolean,
+    hasInstallPermission: Boolean,
+    updateState: UpdateUiState,
     firewallRules: List<FirewallRuleEntity>,
     onSetBlockMode: (BlockMode) -> Unit,
     onSetSensitivity: (SensitivityLevel) -> Unit,
@@ -92,6 +100,13 @@ fun SettingsScreen(
     onSetOverlayOpacity: (Float) -> Unit,
     onSetOverlayCompact: (Boolean) -> Unit,
     onSetAutoStartOverlay: (Boolean) -> Unit,
+    onSetAutoCheckUpdates: (Boolean) -> Unit,
+    onSetAutoDownloadUpdates: (Boolean) -> Unit,
+    onCheckUpdatesNow: () -> Unit,
+    onDownloadUpdate: (ReleaseUpdateInfo) -> Unit,
+    onInstallUpdate: (java.io.File) -> Unit,
+    onOpenGitHubRepo: (String) -> Unit,
+    onRequestInstallPermission: () -> Unit,
     onToggleOverlay: () -> Unit,
     onRequestOverlayPermission: () -> Unit,
     onRequestUsagePermission: () -> Unit,
@@ -364,6 +379,169 @@ fun SettingsScreen(
                             }
                         }
                     }
+                }
+            }
+
+            // GitHub Auto-Update Card
+            item {
+                SettingsCard(title = "Pembaruan Otomatis (GitHub)") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.SystemUpdate,
+                            contentDescription = null,
+                            tint = CyberCyan,
+                            modifier = Modifier.size(22.dp),
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Versi terpasang: v${BuildConfig.VERSION_NAME}",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                color = MaterialTheme.colorScheme.onBackground,
+                            )
+                            Text(
+                                text = "github.com/${settings.githubRepo}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = CyberTextMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+
+                    ToggleSettingRow(
+                        label = "Cek Update Otomatis",
+                        subtitle = "Periksa rilis atau push terbaru setiap aplikasi dibuka.",
+                        checked = settings.autoCheckUpdates,
+                        onCheckedChange = onSetAutoCheckUpdates,
+                    )
+                    ToggleSettingRow(
+                        label = "Unduh APK Otomatis",
+                        subtitle = "Otomatis mengunduh APK begitu rilis baru muncul di GitHub Releases.",
+                        checked = settings.autoDownloadUpdates,
+                        onCheckedChange = onSetAutoDownloadUpdates,
+                    )
+
+                    when (updateState) {
+                        is UpdateUiState.Checking -> {
+                            Text("Memeriksa pembaruan di GitHub...", style = MaterialTheme.typography.bodySmall, color = CyberCyan)
+                            LinearProgressIndicator(color = CyberCyan, trackColor = CyberOutline, modifier = Modifier.fillMaxWidth())
+                        }
+                        is UpdateUiState.UpToDate -> {
+                            val shaInfo = if (updateState.latestCommitSha.isNotBlank()) " • commit ${updateState.latestCommitSha.take(7)}" else ""
+                            Text(
+                                text = "Sudah versi terbaru (v${updateState.currentVersion})$shaInfo • Dicek ${NetworkFormatters.formatTime(updateState.checkedAtMs)}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = CyberEmerald,
+                            )
+                        }
+                        is UpdateUiState.UpdateAvailable -> {
+                            val info = updateState.info
+                            Surface(
+                                color = CyberSurfaceHigh,
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, CyberCyan),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(
+                                        text = if (info.isCommitOnlyNotice) "Push baru terdeteksi (${info.versionTag})" else "Versi baru tersedia: ${info.versionTag}",
+                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                        color = CyberCyan,
+                                    )
+                                    Text(info.changelog, style = MaterialTheme.typography.bodySmall, color = CyberTextSecondary, maxLines = 4, overflow = TextOverflow.Ellipsis)
+                                    if (info.apkDownloadUrl != null) {
+                                        Button(
+                                            onClick = { onDownloadUpdate(info) },
+                                            colors = ButtonDefaults.buttonColors(containerColor = CyberCyan),
+                                            modifier = Modifier.fillMaxWidth(),
+                                        ) {
+                                            Text("Unduh APK (${info.apkName ?: "update.apk"})", fontWeight = FontWeight.Bold)
+                                        }
+                                    } else {
+                                        OutlinedButton(
+                                            onClick = { onOpenGitHubRepo(info.htmlUrl) },
+                                            border = BorderStroke(1.dp, CyberCyan),
+                                            modifier = Modifier.fillMaxWidth(),
+                                        ) {
+                                            Text("Buka Rilis di GitHub", color = CyberCyan)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        is UpdateUiState.Downloading -> {
+                            Text(
+                                text = "Mengunduh ${updateState.info.versionTag}... ${(updateState.progress * 100).roundToInt()}%",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = CyberCyan,
+                            )
+                            LinearProgressIndicator(
+                                progress = { updateState.progress },
+                                color = CyberCyan,
+                                trackColor = CyberOutline,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        is UpdateUiState.ReadyToInstall -> {
+                            Button(
+                                onClick = { onInstallUpdate(updateState.apkFile) },
+                                colors = ButtonDefaults.buttonColors(containerColor = CyberEmerald),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text("Pasang APK ${updateState.info.versionTag} Sekarang", fontWeight = FontWeight.Bold)
+                            }
+                        }
+                        is UpdateUiState.Error -> {
+                            Text(updateState.message, style = MaterialTheme.typography.bodySmall, color = CyberAmber)
+                        }
+                        UpdateUiState.Idle -> {
+                            if (settings.lastUpdateCheckMs > 0L) {
+                                Text(
+                                    text = "Terakhir dicek: ${NetworkFormatters.formatDateTime(settings.lastUpdateCheckMs)}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = CyberTextMuted,
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Button(
+                            onClick = onCheckUpdatesNow,
+                            enabled = updateState !is UpdateUiState.Checking && updateState !is UpdateUiState.Downloading,
+                            colors = ButtonDefaults.buttonColors(containerColor = CyberEmerald),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("check_update_button"),
+                        ) {
+                            Text("Cek Sekarang", maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = { onOpenGitHubRepo("https://github.com/${settings.githubRepo}") },
+                            border = BorderStroke(1.dp, CyberOutline),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Buka GitHub", color = MaterialTheme.colorScheme.onBackground, maxLines = 1)
+                        }
+                    }
+
+                    if (!hasInstallPermission) {
+                        TextButton(onClick = onRequestInstallPermission) {
+                            Text("Izinkan Pasang APK dari Sumber Tidak Dikenal", color = CyberAmber, style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                    Text(
+                        text = "Catatan: Android mewajibkan konfirmasi 1 ketukan saat memasang APK pembaruan. Sertakan workflow GitHub Actions agar setiap push otomatis membuat APK rilis.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = CyberTextMuted,
+                    )
                 }
             }
 

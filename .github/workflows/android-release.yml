@@ -1,0 +1,56 @@
+name: Build & Publish Netra APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: "17"
+          distribution: "temurin"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Build Debug APK (signed with consistent debug keystore)
+        run: ./gradlew assembleDebug --no-daemon
+
+      - name: Prepare versioned APK asset
+        id: meta
+        run: |
+          VERSION_TAG="v1.0.${{ github.run_number }}"
+          APK_PATH=$(find app/build/outputs/apk/debug -name "*.apk" | head -n 1)
+          cp "$APK_PATH" "Netra-${VERSION_TAG}.apk"
+          echo "tag=${VERSION_TAG}" >> "$GITHUB_OUTPUT"
+          echo "apk=Netra-${VERSION_TAG}.apk" >> "$GITHUB_OUTPUT"
+          echo "commit_msg=$(git log -1 --pretty=%s)" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release with APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: "Netra ${{ steps.meta.outputs.tag }}"
+          body: |
+            Pembaruan otomatis dari push terbaru:
+            - ${{ steps.meta.outputs.commit_msg }}
+            - Commit: ${{ github.sha }}
+          files: ${{ steps.meta.outputs.apk }}
+          make_latest: "true"

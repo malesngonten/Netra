@@ -79,6 +79,11 @@ data class MonitorSettings(
     val overlayCompact: Boolean = false,
     val overlayEnabled: Boolean = false,
     val autoStartOverlayWithVpn: Boolean = false,
+    val autoCheckUpdates: Boolean = true,
+    val autoDownloadUpdates: Boolean = false,
+    val githubRepo: String = "malesngonten/Netra",
+    val lastUpdateCheckMs: Long = 0L,
+    val lastKnownCommitSha: String = "",
 )
 
 data class ActivePendingThreat(

@@ -192,6 +192,30 @@ class ThreatAlertManager(private val context: Context) {
         manager.notify(notifId, builder.build())
     }
 
+    fun sendUpdateAvailableNotification(versionTag: String, title: String) {
+        if (!canPostNotifications()) return
+        ensureChannels()
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_NAV_TAB, "settings")
+        }
+        val openPending = PendingIntent.getActivity(
+            context,
+            NOTIF_ID_UPDATE,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notif = NotificationCompat.Builder(context, CHANNEL_THREAT)
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setContentTitle("Pembaruan Netra Tersedia ($versionTag)")
+            .setContentText(title)
+            .setContentIntent(openPending)
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .build()
+        manager.notify(NOTIF_ID_UPDATE, notif)
+    }
+
     fun cancel(notifId: Int) {
         manager.cancel(notifId)
     }
@@ -212,6 +236,7 @@ class ThreatAlertManager(private val context: Context) {
         const val CHANNEL_THREAT = "threat_alert_channel"
         const val NOTIF_ID_VPN = 1001
         const val NOTIF_ID_OVERLAY = 1002
+        const val NOTIF_ID_UPDATE = 1003
 
         const val EXTRA_LOG_ID = "extra_log_id"
         const val EXTRA_TARGET_VALUE = "extra_target_value"

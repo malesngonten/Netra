@@ -143,8 +143,10 @@ private fun WaspadaNetRoot(
     val threatCount by viewModel.threatCount.collectAsStateWithLifecycle()
     val blockedCount by viewModel.blockedCount.collectAsStateWithLifecycle()
     val pendingCount by viewModel.pendingCount.collectAsStateWithLifecycle()
+    val updateState by viewModel.updateState.collectAsStateWithLifecycle()
 
     var hasOverlayPermission by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
+    var hasInstallPermission by remember { mutableStateOf(viewModel.canRequestPackageInstalls()) }
     var hasNotificationPermission by remember {
         mutableStateOf(
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -203,10 +205,38 @@ private fun WaspadaNetRoot(
         viewModel.refreshPermissions()
     }
 
+    val installPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        hasInstallPermission = viewModel.canRequestPackageInstalls()
+    }
+
+    fun openExternalUrl(url: String) {
+        runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        }
+    }
+
+    fun handleInstallApk(apkFile: java.io.File) {
+        hasInstallPermission = viewModel.canRequestPackageInstalls()
+        if (!hasInstallPermission) {
+            scope.launch {
+                snackbarHostState.showSnackbar("Izinkan Netra memasang pembaruan APK lalu ketuk Pasang lagi.")
+            }
+            installPermissionLauncher.launch(viewModel.buildInstallPermissionIntent())
+            return
+        }
+        viewModel.installDownloadedUpdate(apkFile)
+    }
+
     LaunchedEffect(Unit) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasNotificationPermission) {
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
+        viewModel.autoCheckUpdatesOnLaunch()
     }
 
     fun requestVpnToggle() {
@@ -364,10 +394,14 @@ private fun WaspadaNetRoot(
                         recentLogs = recentLogs,
                         activeThreat = activeThreat,
                         settings = settings,
+                        updateState = updateState,
                         onToggleVpn = { requestVpnToggle() },
                         onToggleOverlay = { requestOverlayToggle() },
                         onRequestUsagePermission = { requestUsagePermission() },
                         onResolveThreat = { threat, block -> viewModel.resolvePendingThreat(threat, block) },
+                        onDownloadUpdate = { info -> viewModel.downloadAndPrepareUpdate(info) },
+                        onInstallUpdate = { file -> handleInstallApk(file) },
+                        onOpenReleasePage = { url -> openExternalUrl(url) },
                         onOpenAppsTab = { currentTab = AppTab.APPS },
                         onOpenTrafficTab = { currentTab = AppTab.TRAFFIC },
                         onOpenAppDetail = { app ->
@@ -405,6 +439,8 @@ private fun WaspadaNetRoot(
                         hasOverlayPermission = hasOverlayPermission,
                         hasUsagePermission = hasUsagePermission,
                         hasNotificationPermission = hasNotificationPermission,
+                        hasInstallPermission = hasInstallPermission,
+                        updateState = updateState,
                         firewallRules = firewallRules,
                         onSetBlockMode = viewModel::setBlockMode,
                         onSetSensitivity = viewModel::setSensitivity,
@@ -416,6 +452,13 @@ private fun WaspadaNetRoot(
                         onSetOverlayOpacity = viewModel::setOverlayOpacity,
                         onSetOverlayCompact = viewModel::setOverlayCompact,
                         onSetAutoStartOverlay = viewModel::setAutoStartOverlay,
+                        onSetAutoCheckUpdates = viewModel::setAutoCheckUpdates,
+                        onSetAutoDownloadUpdates = viewModel::setAutoDownloadUpdates,
+                        onCheckUpdatesNow = { viewModel.checkForUpdates(manual = true) },
+                        onDownloadUpdate = { info -> viewModel.downloadAndPrepareUpdate(info) },
+                        onInstallUpdate = { file -> handleInstallApk(file) },
+                        onOpenGitHubRepo = { url -> openExternalUrl(url) },
+                        onRequestInstallPermission = { installPermissionLauncher.launch(viewModel.buildInstallPermissionIntent()) },
                         onToggleOverlay = { requestOverlayToggle() },
                         onRequestOverlayPermission = { requestOverlayPermission() },
                         onRequestUsagePermission = { requestUsagePermission() },
