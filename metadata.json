@@ -1,0 +1,6 @@
+{
+  "name": "Netra",
+  "description": "Pemantau lalu lintas internet real-time, grafik upload/download per aplikasi, deteksi domain/URL mencurigakan, widget melayang, dan peringatan bahaya instan.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

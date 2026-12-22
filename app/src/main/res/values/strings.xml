@@ -1,0 +1,15 @@
+<resources>
+    <string name="app_name">Netra</string>
+    <string name="nav_dashboard">Pantau</string>
+    <string name="nav_apps">Aplikasi</string>
+    <string name="nav_traffic">Lalu Lintas</string>
+    <string name="nav_settings">Aturan</string>
+    <string name="channel_monitor_name">Layanan Pemantauan</string>
+    <string name="channel_monitor_desc">Menampilkan status pemantauan jaringan dan widget melayang real-time.</string>
+    <string name="channel_threat_name">Peringatan Ancaman</string>
+    <string name="channel_threat_desc">Notifikasi darurat instan saat aktivitas jaringan mencurigakan terdeteksi.</string>
+    <string name="notif_monitor_title">Netra Aktif</string>
+    <string name="notif_stop">Hentikan</string>
+    <string name="notif_block_now">Blokir Sekarang</string>
+    <string name="notif_allow">Izinkan</string>
+</resources>
