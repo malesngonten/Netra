@@ -414,10 +414,19 @@ private fun WaspadaNetRoot(
                     AppTab.APPS -> AppsScreen(
                         apps = appTrafficList,
                         hasUsagePermission = hasUsagePermission,
+                        bypassedApps = settings.bypassedApps,
                         selectedApp = selectedApp,
                         onSelectApp = { selectedApp = it },
                         onToggleAppBlock = { pkg, name, block ->
                             viewModel.toggleAppBlock(pkg, name, block)
+                        },
+                        onToggleBypassApp = { pkg, bypass ->
+                            viewModel.toggleBypassApp(pkg, bypass)
+                            scope.launch {
+                                snackbarHostState.showSnackbar(
+                                    if (bypass) "Aplikasi dikecualikan dari VPN." else "Aplikasi kembali dipantau VPN."
+                                )
+                            }
                         },
                         onRequestUsagePermission = { requestUsagePermission() },
                         observeLogsForApp = { pkg -> viewModel.observeLogsForApp(pkg) },
@@ -443,6 +452,12 @@ private fun WaspadaNetRoot(
                         updateState = updateState,
                         firewallRules = firewallRules,
                         onSetBlockMode = viewModel::setBlockMode,
+                        onSetVpnInspectMode = { mode ->
+                            viewModel.setVpnInspectMode(mode)
+                            scope.launch {
+                                snackbarHostState.showSnackbar("Mode VPN diubah ke: ${mode.shortLabel}")
+                            }
+                        },
                         onSetSensitivity = viewModel::setSensitivity,
                         onSetUploadThreshold = viewModel::setUploadSpikeThreshold,
                         onSetInstantAlerts = viewModel::setInstantAlerts,

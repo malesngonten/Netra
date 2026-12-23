@@ -86,9 +86,11 @@ private enum class AppFilter(val label: String) {
 fun AppsScreen(
     apps: List<AppTrafficInfo>,
     hasUsagePermission: Boolean,
+    bypassedApps: Set<String>,
     selectedApp: AppTrafficInfo?,
     onSelectApp: (AppTrafficInfo?) -> Unit,
     onToggleAppBlock: (String, String, Boolean) -> Unit,
+    onToggleBypassApp: (String, Boolean) -> Unit,
     onRequestUsagePermission: () -> Unit,
     observeLogsForApp: (String) -> Flow<List<TrafficLogEntity>>,
     modifier: Modifier = Modifier,
@@ -355,6 +357,46 @@ fun AppsScreen(
                         if (selectedApp.isBlocked) "Buka Blokir Internet Aplikasi" else "Blokir Semua Koneksi Aplikasi",
                         fontWeight = FontWeight.Bold,
                     )
+                }
+
+                // Split-tunneling bypass toggle so sensitive apps like Gemini / banking never break
+                val isBypassed = bypassedApps.contains(selectedApp.packageName)
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = CyberSurfaceHigh,
+                    border = BorderStroke(1.dp, if (isBypassed) CyberCyan else CyberOutline),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Kecualikan dari VPN (Bypass)",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = if (isBypassed) CyberCyan else MaterialTheme.colorScheme.onBackground,
+                            )
+                            Text(
+                                text = "Aktifkan jika aplikasi ini (mis. Gemini / m-banking) gagal terhubung saat VPN menyala.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = CyberTextMuted,
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Switch(
+                            checked = isBypassed,
+                            onCheckedChange = { bypass ->
+                                onToggleBypassApp(selectedApp.packageName, bypass)
+                            },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = CyberCyan,
+                                checkedTrackColor = CyberSurfaceHigh,
+                            ),
+                        )
+                    }
                 }
 
                 Text(

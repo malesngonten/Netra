@@ -43,6 +43,19 @@ enum class SensitivityLevel(val label: String, val alertScoreThreshold: Int) {
     AGGRESSIVE("Agresif", 25),
 }
 
+enum class VpnInspectMode(val label: String, val shortLabel: String, val description: String) {
+    DNS_ONLY(
+        label = "DNS Saja (Aman & Stabil)",
+        shortLabel = "DNS Aman",
+        description = "Disarankan! Gemini, Chrome, game, & perbankan tidak terganggu sama sekali. Tetap memantau & memblokir domain berbahaya."
+    ),
+    FULL_INSPECTION(
+        label = "Inspeksi Penuh (TLS SNI & URL)",
+        shortLabel = "Penuh",
+        description = "Memeriksa paket TCP/UDP untuk menangkap nama host HTTPS & URL HTTP. Kecualikan aplikasi sensitif lewat fitur Bypass."
+    ),
+}
+
 data class SpeedSample(
     val timestampMs: Long,
     val downloadBps: Long,
@@ -69,6 +82,8 @@ data class AppTrafficInfo(
 
 data class MonitorSettings(
     val blockMode: BlockMode = BlockMode.ASK_APPROVAL,
+    val vpnInspectMode: VpnInspectMode = VpnInspectMode.DNS_ONLY,
+    val bypassedApps: Set<String> = DEFAULT_BYPASSED_APPS,
     val sensitivity: SensitivityLevel = SensitivityLevel.BALANCED,
     val uploadSpikeThresholdKbps: Int = 250,
     val instantAlertNotifications: Boolean = true,
@@ -84,7 +99,13 @@ data class MonitorSettings(
     val githubRepo: String = "malesngonten/Netra",
     val lastUpdateCheckMs: Long = 0L,
     val lastKnownCommitSha: String = "",
-)
+) {
+    companion object {
+        val DEFAULT_BYPASSED_APPS = setOf(
+            "com.google.android.apps.bard", // Google Gemini
+        )
+    }
+}
 
 data class ActivePendingThreat(
     val logId: Long,

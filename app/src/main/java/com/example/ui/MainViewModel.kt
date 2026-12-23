@@ -14,6 +14,8 @@ import com.example.data.model.RuleAction
 import com.example.data.model.RuleTargetType
 import com.example.data.model.SensitivityLevel
 import com.example.data.model.SpeedSample
+import com.example.data.model.VpnInspectMode
+import com.example.service.PacketMonitorVpnService
 import com.example.update.ReleaseUpdateInfo
 import com.example.update.UpdateCheckResult
 import com.example.update.UpdateUiState
@@ -170,6 +172,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setAutoStartOverlay(enabled: Boolean) = viewModelScope.launch { settingsRepo.setAutoStartOverlay(enabled) }
     fun setAutoCheckUpdates(enabled: Boolean) = viewModelScope.launch { settingsRepo.setAutoCheckUpdates(enabled) }
     fun setAutoDownloadUpdates(enabled: Boolean) = viewModelScope.launch { settingsRepo.setAutoDownloadUpdates(enabled) }
+
+    fun setVpnInspectMode(mode: VpnInspectMode) {
+        viewModelScope.launch {
+            settingsRepo.setVpnInspectMode(mode)
+            if (isVpnRunning.value) {
+                PacketMonitorVpnService.restart(app)
+            }
+        }
+    }
+
+    fun toggleBypassApp(packageName: String, bypass: Boolean) {
+        viewModelScope.launch {
+            settingsRepo.toggleBypassApp(packageName, bypass)
+            if (isVpnRunning.value) {
+                PacketMonitorVpnService.restart(app)
+            }
+        }
+    }
 
     fun canRequestPackageInstalls(): Boolean = updateManager.canRequestPackageInstalls()
     fun buildInstallPermissionIntent() = updateManager.buildInstallPermissionIntent()

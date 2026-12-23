@@ -61,6 +61,7 @@ import com.example.data.model.MonitorSettings
 import com.example.data.model.RuleAction
 import com.example.data.model.RuleTargetType
 import com.example.data.model.SensitivityLevel
+import com.example.data.model.VpnInspectMode
 import com.example.ui.components.CyberSectionHeader
 import com.example.ui.theme.CyberAmber
 import com.example.ui.theme.CyberCrimson
@@ -91,6 +92,7 @@ fun SettingsScreen(
     updateState: UpdateUiState,
     firewallRules: List<FirewallRuleEntity>,
     onSetBlockMode: (BlockMode) -> Unit,
+    onSetVpnInspectMode: (VpnInspectMode) -> Unit,
     onSetSensitivity: (SensitivityLevel) -> Unit,
     onSetUploadThreshold: (Int) -> Unit,
     onSetInstantAlerts: (Boolean) -> Unit,
@@ -141,6 +143,53 @@ fun SettingsScreen(
                         text = "Atur keputusan pemblokiran, sensitivitas ancaman, widget melayang, & daftar blokir",
                         style = MaterialTheme.typography.bodySmall,
                         color = CyberTextSecondary,
+                    )
+                }
+            }
+
+            // VPN Compatibility Mode (Fixes Gemini / banking / QUIC issues)
+            item {
+                SettingsCard(title = "Mode VPN & Kompatibilitas") {
+                    VpnInspectMode.entries.forEach { mode ->
+                        val selected = settings.vpnInspectMode == mode
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onSetVpnInspectMode(mode) }
+                                .testTag("vpn_mode_${mode.name.lowercase()}"),
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (selected) CyberEmeraldDark.copy(alpha = 0.7f) else CyberSurfaceHigh,
+                            border = BorderStroke(1.dp, if (selected) CyberEmerald else CyberOutline),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                RadioButton(
+                                    selected = selected,
+                                    onClick = { onSetVpnInspectMode(mode) },
+                                    colors = RadioButtonDefaults.colors(selectedColor = CyberEmerald),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Column {
+                                    Text(
+                                        text = mode.label,
+                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                        color = if (selected) CyberEmerald else MaterialTheme.colorScheme.onBackground,
+                                    )
+                                    Text(
+                                        text = mode.description,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = CyberTextSecondary,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    Text(
+                        text = "Aplikasi dikecualikan dari VPN (Bypass): ${settings.bypassedApps.size} aplikasi (Gemini otomatis dikecualikan). Anda bisa mengubahnya dari detail aplikasi di tab Aplikasi.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = CyberTextMuted,
                     )
                 }
             }

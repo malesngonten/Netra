@@ -3,6 +3,7 @@ package com.example.service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -14,6 +15,7 @@ import com.example.data.model.BlockMode
 import com.example.data.model.RuleAction
 import com.example.data.model.RuleTargetType
 import com.example.data.model.ThreatLevel
+import com.example.data.model.VpnInspectMode
 import com.example.network.PacketParser
 import com.example.network.ParsedPacket
 import com.example.network.ResolvedApp
@@ -23,6 +25,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -30,6 +33,7 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.nio.ByteBuffer
@@ -44,17 +48,26 @@ class PacketMonitorVpnService : VpnService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var tunnelJob: Job? = null
     private var notifJob: Job? = null
+    private var cleanupJob: Job? = null
     private val isRunning = AtomicBoolean(false)
 
     private lateinit var repository: LiveTelemetryRepository
     private lateinit var alertManager: ThreatAlertManager
 
-    // Dedup alerts so a single noisy host doesn't spam notifications every millisecond
+    @Volatile
+    private var upstreamDnsServers: List<String> = listOf(DEFAULT_DNS_PRIMARY, DEFAULT_DNS_SECONDARY)
+
+    @Volatile
+    private var activeMode: VpnInspectMode = VpnInspectMode.DNS_ONLY
+
+    // Dedup alerts so a single noisy host doesn't spam notifications
     private val lastAlertTimestamp = ConcurrentHashMap<String, Long>()
     // Short-lived cache mapping resolved DNS IP -> domain for SNI-less TCP inspection
     private val ipToDomainCache = ConcurrentHashMap<String, String>()
-    // Active lightweight TCP proxy sessions keyed by clientIp:clientPort->dstIp:dstPort
+    // Active ordered TCP sessions
     private val tcpSessions = ConcurrentHashMap<String, TcpSession>()
+    // Persistent UDP NAT sessions (fixes QUIC/HTTP3/WebRTC!)
+    private val udpSessions = ConcurrentHashMap<String, UdpSession>()
     private val outputWriteLock = Any()
 
     private class TcpSession(
@@ -65,13 +78,31 @@ class PacketMonitorVpnService : VpnService() {
         val dstIp: String,
         val clientPort: Int,
         val dstPort: Int,
-        val channel: SocketChannel,
         val app: ResolvedApp,
-        val serverSeq: AtomicLong = AtomicLong(1000L),
+        val serverSeq: AtomicLong = AtomicLong(System.nanoTime() and 0x7FFFFFFFL),
         val clientNextSeq: AtomicLong = AtomicLong(0L),
         val inspectedFirstPayload: AtomicBoolean = AtomicBoolean(false),
         val blocked: AtomicBoolean = AtomicBoolean(false),
+        val outboundQueue: Channel<ByteArray> = Channel(capacity = 128),
+        @Volatile var channel: SocketChannel? = null,
         @Volatile var domain: String = "",
+        @Volatile var closed: Boolean = false,
+        @Volatile var lastActiveMs: Long = System.currentTimeMillis(),
+        var readerJob: Job? = null,
+        var writerJob: Job? = null,
+    )
+
+    private class UdpSession(
+        val key: String,
+        val clientIpBytes: ByteArray,
+        val dstIpBytes: ByteArray,
+        val dstIp: String,
+        val clientPort: Int,
+        val dstPort: Int,
+        val socket: DatagramSocket,
+        val app: ResolvedApp,
+        @Volatile var domain: String = "",
+        @Volatile var lastActiveMs: Long = System.currentTimeMillis(),
         @Volatile var closed: Boolean = false,
         var readerJob: Job? = null,
     )
@@ -84,18 +115,56 @@ class PacketMonitorVpnService : VpnService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            stopVpn()
-            stopSelf()
-            return START_NOT_STICKY
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopVpn()
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_RESTART -> {
+                stopVpn(removeForeground = false)
+                startVpn()
+                return START_STICKY
+            }
+            else -> {
+                startVpn()
+                return START_STICKY
+            }
         }
-        startVpn()
-        return START_STICKY
+    }
+
+    private fun discoverUpstreamDns(): List<String> {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val discovered = runCatching {
+            val active = cm?.activeNetwork
+            val props = cm?.getLinkProperties(active)
+            props?.dnsServers
+                ?.filterIsInstance<Inet4Address>()
+                ?.mapNotNull { it.hostAddress }
+                ?.filter { it.isNotBlank() && it != VIRTUAL_DNS_IP && it != VPN_ADDRESS }
+                .orEmpty()
+        }.getOrDefault(emptyList())
+
+        return if (discovered.isNotEmpty()) {
+            (discovered + listOf(DEFAULT_DNS_PRIMARY, DEFAULT_DNS_SECONDARY)).distinct()
+        } else {
+            listOf(DEFAULT_DNS_PRIMARY, DEFAULT_DNS_SECONDARY)
+        }
     }
 
     private fun startVpn() {
         if (isRunning.getAndSet(true)) return
-        val notification = alertManager.buildMonitorNotification()
+
+        val settings = repository.currentSettings.value
+        activeMode = settings.vpnInspectMode
+        upstreamDnsServers = discoverUpstreamDns()
+
+        val modeTitle = if (activeMode == VpnInspectMode.DNS_ONLY) {
+            "Netra Aktif (Mode DNS Aman)"
+        } else {
+            "Netra Aktif (Inspeksi Penuh)"
+        }
+        val notification = alertManager.buildMonitorNotification(title = modeTitle)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(
                 ThreatAlertManager.NOTIF_ID_VPN,
@@ -108,13 +177,31 @@ class PacketMonitorVpnService : VpnService() {
 
         val established = runCatching {
             val builder = Builder()
-                .setSession("Netra Inspeksi")
+                .setSession("Netra ${activeMode.shortLabel}")
                 .setMtu(1500)
                 .addAddress(VPN_ADDRESS, 32)
-                .addRoute("0.0.0.0", 0)
-                .addDnsServer(PRIMARY_DNS)
-                .addDnsServer(SECONDARY_DNS)
+                .setBlocking(true)
+
+            if (activeMode == VpnInspectMode.DNS_ONLY) {
+                // SAFE MODE: ONLY route virtual DNS IP (10.8.0.1) through VPN!
+                // Gemini, Chrome, YouTube, banking, games, & QUIC bypass the tunnel natively at 100% speed.
+                builder.addDnsServer(VIRTUAL_DNS_IP)
+                builder.addRoute(VIRTUAL_DNS_IP, 32)
+            } else {
+                // FULL INSPECTION MODE: route IPv4 through ordered TCP + persistent UDP NAT proxy
+                builder.addRoute("0.0.0.0", 0)
+                upstreamDnsServers.take(2).forEach { builder.addDnsServer(it) }
+            }
+
+            // Always exclude Netra itself to prevent routing loops
             runCatching { builder.addDisallowedApplication(packageName) }
+            // Apply user split-tunneling bypass apps (e.g., Gemini, banking apps)
+            settings.bypassedApps.forEach { bypassedPkg ->
+                if (bypassedPkg.isNotBlank() && bypassedPkg != packageName) {
+                    runCatching { builder.addDisallowedApplication(bypassedPkg) }
+                }
+            }
+
             builder.establish()
         }.onFailure { e ->
             Log.e(TAG, "Failed to establish VPN interface", e)
@@ -164,6 +251,23 @@ class PacketMonitorVpnService : VpnService() {
                 )
             }
         }
+
+        cleanupJob = serviceScope.launch {
+            while (isActive && isRunning.get()) {
+                delay(15_000L)
+                val now = System.currentTimeMillis()
+                udpSessions.entries.toList().forEach { (k, s) ->
+                    if (now - s.lastActiveMs > UDP_IDLE_TIMEOUT_MS) {
+                        closeUdpSession(k)
+                    }
+                }
+                tcpSessions.entries.toList().forEach { (k, s) ->
+                    if (now - s.lastActiveMs > TCP_IDLE_TIMEOUT_MS) {
+                        closeTcpSession(k)
+                    }
+                }
+            }
+        }
     }
 
     private fun handleOutboundPacket(
@@ -172,15 +276,12 @@ class PacketMonitorVpnService : VpnService() {
         outStream: FileOutputStream,
     ) {
         val parsed = PacketParser.parse(raw, length) ?: return
-        if (parsed.ipVersion != 4) {
-            // Focus userspace NAT on IPv4 while safely recording IPv6 telemetry if observed
-            return
-        }
+        if (parsed.ipVersion != 4) return
 
         when {
             parsed.isDns && parsed.isUdp -> handleDnsPacket(raw, parsed, outStream)
-            parsed.isUdp -> handleUdpPacket(raw, parsed, outStream)
-            parsed.isTcp -> handleTcpPacket(raw, parsed, outStream)
+            activeMode == VpnInspectMode.FULL_INSPECTION && parsed.isUdp -> handleUdpPacket(raw, parsed, outStream)
+            activeMode == VpnInspectMode.FULL_INSPECTION && parsed.isTcp -> handleTcpPacket(raw, parsed, outStream)
         }
     }
 
@@ -228,7 +329,6 @@ class PacketMonitorVpnService : VpnService() {
         }
 
         // Evaluate DNS domain threat before forwarding
-        var autoBlocked = false
         if (settings.monitorDnsQueries && domain.isNotBlank()) {
             val explicitlyAllowed = repository.isTargetExplicitlyAllowed(app.packageName, domain, packet.dstIp)
             val assessment = if (explicitlyAllowed) {
@@ -251,7 +351,6 @@ class PacketMonitorVpnService : VpnService() {
                 val shouldAutoBlock = settings.blockMode == BlockMode.AUTO_BLOCK &&
                     assessment.level.severity >= ThreatLevel.HIGH.severity
                 if (shouldAutoBlock) {
-                    autoBlocked = true
                     PacketParser.buildBlockedDnsResponse(raw, packet)?.let { resp ->
                         writeToTun(outStream, resp)
                     }
@@ -276,7 +375,7 @@ class PacketMonitorVpnService : VpnService() {
                     actionTaken = action,
                     autoBlocked = shouldAutoBlock,
                 )
-                if (autoBlocked) {
+                if (shouldAutoBlock) {
                     serviceScope.launch {
                         repository.addRule(
                             targetType = RuleTargetType.DOMAIN,
@@ -309,51 +408,80 @@ class PacketMonitorVpnService : VpnService() {
             }
         }
 
-        // Forward real DNS query over a protected DatagramSocket
+        // Forward DNS query to real upstream DNS server via protected DatagramSocket
         val srcIpBytes = raw.copyOfRange(12, 16)
         val dstIpBytes = raw.copyOfRange(16, 20)
         val dnsQuery = raw.copyOfRange(packet.payloadOffset, packet.payloadOffset + packet.payloadLength)
+        val candidates = if (packet.dstIp == VIRTUAL_DNS_IP || packet.dstIp.isBlank()) {
+            upstreamDnsServers
+        } else {
+            listOf(packet.dstIp) + upstreamDnsServers
+        }
+
         serviceScope.launch {
-            runCatching {
-                DatagramSocket().use { socket ->
-                    protect(socket)
-                    socket.soTimeout = 4000
-                    val upstream = InetAddress.getByName(packet.dstIp.ifBlank { PRIMARY_DNS })
-                    val outPkt = DatagramPacket(dnsQuery, dnsQuery.size, upstream, 53)
-                    socket.send(outPkt)
+            var answered = false
+            for (upstreamHost in candidates.take(2)) {
+                if (answered) break
+                runCatching {
+                    DatagramSocket().use { socket ->
+                        protect(socket)
+                        socket.soTimeout = 3000
+                        val upstream = InetAddress.getByName(upstreamHost)
+                        socket.send(DatagramPacket(dnsQuery, dnsQuery.size, upstream, 53))
 
-                    val recvBuf = ByteArray(2048)
-                    val inPkt = DatagramPacket(recvBuf, recvBuf.size)
-                    socket.receive(inPkt)
+                        val recvBuf = ByteArray(4096)
+                        val inPkt = DatagramPacket(recvBuf, recvBuf.size)
+                        socket.receive(inPkt)
 
-                    // Cache resolved IPv4 answers to help attribute subsequent TCP connections
-                    if (domain.isNotBlank()) {
-                        extractDnsAnswerIps(recvBuf, inPkt.length).forEach { resolvedIp ->
-                            ipToDomainCache[resolvedIp] = domain
+                        if (domain.isNotBlank()) {
+                            extractDnsAnswerIps(recvBuf, inPkt.length).forEach { resolvedIp ->
+                                ipToDomainCache[resolvedIp] = domain
+                            }
                         }
-                    }
 
-                    val responsePacket = PacketParser.buildIpv4UdpPacket(
-                        srcIpBytes = dstIpBytes,
-                        dstIpBytes = srcIpBytes,
-                        srcPort = packet.dstPort,
-                        dstPort = packet.srcPort,
-                        payload = recvBuf,
-                        payloadLength = inPkt.length,
-                    )
-                    writeToTun(outStream, responsePacket)
-                    repository.recordLiveAppBytes(app, inPkt.length.toLong(), dnsQuery.size.toLong(), domain)
+                        // Reply with the original destination IP (e.g. 10.8.0.1 in DNS-only mode)
+                        val responsePacket = PacketParser.buildIpv4UdpPacket(
+                            srcIpBytes = dstIpBytes,
+                            dstIpBytes = srcIpBytes,
+                            srcPort = packet.dstPort,
+                            dstPort = packet.srcPort,
+                            payload = recvBuf,
+                            payloadLength = inPkt.length,
+                        )
+                        writeToTun(outStream, responsePacket)
+                        repository.recordLiveAppBytes(app, inPkt.length.toLong(), dnsQuery.size.toLong(), domain)
+                        answered = true
+                    }
                 }
             }
         }
     }
 
+    /**
+     * Persistent UDP NAT session forwarding (properly preserves source ports and streams for QUIC/HTTP3).
+     */
     private fun handleUdpPacket(
         raw: ByteArray,
         packet: ParsedPacket,
         outStream: FileOutputStream,
     ) {
+        val key = "${packet.srcIp}:${packet.srcPort}->${packet.dstIp}:${packet.dstPort}"
         val domainHint = ipToDomainCache[packet.dstIp].orEmpty()
+        val payload = raw.copyOfRange(packet.payloadOffset, packet.payloadOffset + packet.payloadLength)
+
+        val existing = udpSessions[key]
+        if (existing != null && !existing.closed) {
+            existing.lastActiveMs = System.currentTimeMillis()
+            serviceScope.launch {
+                runCatching {
+                    val addr = InetAddress.getByName(existing.dstIp)
+                    existing.socket.send(DatagramPacket(payload, payload.size, addr, existing.dstPort))
+                    repository.recordLiveAppBytes(existing.app, 0L, payload.size.toLong(), existing.domain)
+                }
+            }
+            return
+        }
+
         val app = repository.appResolver.resolveConnectionOwner(
             protocolNumber = PacketParser.PROTO_UDP,
             srcIp = packet.srcIp,
@@ -362,39 +490,72 @@ class PacketMonitorVpnService : VpnService() {
             dstPort = packet.dstPort,
             domainHint = domainHint,
         )
-
-        if (repository.isTargetBlocked(app.packageName, domainHint, packet.dstIp)) {
-            return
-        }
+        if (repository.isTargetBlocked(app.packageName, domainHint, packet.dstIp)) return
 
         val srcIpBytes = raw.copyOfRange(12, 16)
         val dstIpBytes = raw.copyOfRange(16, 20)
-        val payload = raw.copyOfRange(packet.payloadOffset, packet.payloadOffset + packet.payloadLength)
-        serviceScope.launch {
-            runCatching {
-                DatagramSocket().use { socket ->
-                    protect(socket)
-                    socket.soTimeout = 3000
-                    val addr = InetAddress.getByName(packet.dstIp)
-                    socket.send(DatagramPacket(payload, payload.size, addr, packet.dstPort))
-                    val recvBuf = ByteArray(4096)
+        val socket = runCatching {
+            DatagramSocket().also { s ->
+                protect(s)
+                s.soTimeout = 0
+            }
+        }.getOrNull() ?: return
+
+        val session = UdpSession(
+            key = key,
+            clientIpBytes = srcIpBytes,
+            dstIpBytes = dstIpBytes,
+            dstIp = packet.dstIp,
+            clientPort = packet.srcPort,
+            dstPort = packet.dstPort,
+            socket = socket,
+            app = app,
+            domain = domainHint,
+        )
+        udpSessions[key] = session
+
+        // Continuous receive loop for bidirectional UDP / QUIC streams
+        session.readerJob = serviceScope.launch {
+            val recvBuf = ByteArray(4096)
+            try {
+                while (isActive && !session.closed && isRunning.get()) {
                     val inPkt = DatagramPacket(recvBuf, recvBuf.size)
                     socket.receive(inPkt)
+                    session.lastActiveMs = System.currentTimeMillis()
                     val resp = PacketParser.buildIpv4UdpPacket(
-                        srcIpBytes = dstIpBytes,
-                        dstIpBytes = srcIpBytes,
-                        srcPort = packet.dstPort,
-                        dstPort = packet.srcPort,
+                        srcIpBytes = session.dstIpBytes,
+                        dstIpBytes = session.clientIpBytes,
+                        srcPort = session.dstPort,
+                        dstPort = session.clientPort,
                         payload = recvBuf,
                         payloadLength = inPkt.length,
                     )
                     writeToTun(outStream, resp)
-                    repository.recordLiveAppBytes(app, inPkt.length.toLong(), payload.size.toLong(), domainHint)
+                    repository.recordLiveAppBytes(session.app, inPkt.length.toLong(), 0L, session.domain)
                 }
+            } catch (_: Exception) {
+                // Socket closed
+            } finally {
+                closeUdpSession(key)
+            }
+        }
+
+        // Send initial packet
+        serviceScope.launch {
+            runCatching {
+                val addr = InetAddress.getByName(packet.dstIp)
+                socket.send(DatagramPacket(payload, payload.size, addr, packet.dstPort))
+                repository.recordLiveAppBytes(app, 0L, payload.size.toLong(), domainHint)
+            }.onFailure {
+                closeUdpSession(key)
             }
         }
     }
 
+    /**
+     * Ordered TCP proxy using a per-session outbound Channel so TLS ClientHello and HTTP payloads
+     * never arrive out-of-order.
+     */
     private fun handleTcpPacket(
         raw: ByteArray,
         packet: ParsedPacket,
@@ -405,6 +566,9 @@ class PacketMonitorVpnService : VpnService() {
         val dstIpBytes = raw.copyOfRange(16, 20)
 
         if (packet.isSyn) {
+            // Deduplicate SYN retransmissions
+            if (tcpSessions.containsKey(key)) return
+
             val domainHint = ipToDomainCache[packet.dstIp].orEmpty()
             val app = repository.appResolver.resolveConnectionOwner(
                 protocolNumber = PacketParser.PROTO_TCP,
@@ -415,7 +579,6 @@ class PacketMonitorVpnService : VpnService() {
                 domainHint = domainHint,
             )
 
-            // Enforce immediate RST if blocked
             if (repository.isTargetBlocked(app.packageName, domainHint, packet.dstIp)) {
                 val rst = PacketParser.buildIpv4TcpPacket(
                     srcIpBytes = dstIpBytes,
@@ -430,18 +593,32 @@ class PacketMonitorVpnService : VpnService() {
                 return
             }
 
-            // Connect real protected upstream TCP socket
+            val session = TcpSession(
+                key = key,
+                clientIpBytes = srcIpBytes,
+                dstIpBytes = dstIpBytes,
+                clientIp = packet.srcIp,
+                dstIp = packet.dstIp,
+                clientPort = packet.srcPort,
+                dstPort = packet.dstPort,
+                app = app,
+                clientNextSeq = AtomicLong(packet.tcpSeq + 1L),
+                domain = domainHint,
+            )
+            tcpSessions[key] = session
+
             serviceScope.launch {
-                val channel = runCatching {
-                    SocketChannel.open().also { ch ->
-                        protect(ch.socket())
-                        ch.socket().soTimeout = 15000
-                        ch.configureBlocking(true)
-                        ch.connect(InetSocketAddress(packet.dstIp, packet.dstPort))
+                val ch = runCatching {
+                    SocketChannel.open().also { sockCh ->
+                        protect(sockCh.socket())
+                        sockCh.socket().tcpNoDelay = true
+                        sockCh.socket().soTimeout = 30_000
+                        sockCh.configureBlocking(true)
+                        sockCh.connect(InetSocketAddress(packet.dstIp, packet.dstPort))
                     }
                 }.getOrNull()
 
-                if (channel == null) {
+                if (ch == null || session.closed) {
                     val rst = PacketParser.buildIpv4TcpPacket(
                         srcIpBytes = dstIpBytes,
                         dstIpBytes = srcIpBytes,
@@ -452,25 +629,12 @@ class PacketMonitorVpnService : VpnService() {
                         flags = TCP_RST or TCP_ACK,
                     )
                     writeToTun(outStream, rst)
+                    closeTcpSession(key)
                     return@launch
                 }
 
-                val session = TcpSession(
-                    key = key,
-                    clientIpBytes = srcIpBytes,
-                    dstIpBytes = dstIpBytes,
-                    clientIp = packet.srcIp,
-                    dstIp = packet.dstIp,
-                    clientPort = packet.srcPort,
-                    dstPort = packet.dstPort,
-                    channel = channel,
-                    app = app,
-                    clientNextSeq = AtomicLong(packet.tcpSeq + 1L),
-                    domain = domainHint,
-                )
-                tcpSessions[key] = session
+                session.channel = ch
 
-                // Reply SYN-ACK to client app
                 val synAck = PacketParser.buildIpv4TcpPacket(
                     srcIpBytes = dstIpBytes,
                     dstIpBytes = srcIpBytes,
@@ -482,14 +646,37 @@ class PacketMonitorVpnService : VpnService() {
                 )
                 writeToTun(outStream, synAck)
 
-                // Start upstream -> client reader coroutine
+                // Dedicated sequential writer coroutine prevents out-of-order TLS corruption
+                session.writerJob = serviceScope.launch {
+                    try {
+                        for (chunk in session.outboundQueue) {
+                            if (session.closed) break
+                            val buf = ByteBuffer.wrap(chunk)
+                            while (buf.hasRemaining()) {
+                                ch.write(buf)
+                            }
+                            session.lastActiveMs = System.currentTimeMillis()
+                            repository.recordLiveAppBytes(
+                                app = session.app,
+                                rxDelta = 0L,
+                                txDelta = chunk.size.toLong(),
+                                domain = session.domain.ifBlank { session.dstIp },
+                            )
+                        }
+                    } catch (_: Exception) {
+                        closeTcpSession(key)
+                    }
+                }
+
+                // Upstream -> client reader coroutine
                 session.readerJob = serviceScope.launch {
                     val readBuf = ByteArray(1400)
                     try {
-                        val input = channel.socket().getInputStream()
+                        val input = ch.socket().getInputStream()
                         while (isActive && !session.closed && isRunning.get()) {
                             val n = input.read(readBuf)
                             if (n <= 0) break
+                            session.lastActiveMs = System.currentTimeMillis()
                             val seq = session.serverSeq.getAndAdd(n.toLong())
                             val dataPkt = PacketParser.buildIpv4TcpPacket(
                                 srcIpBytes = session.dstIpBytes,
@@ -525,7 +712,7 @@ class PacketMonitorVpnService : VpnService() {
                     } catch (_: Exception) {
                         // Upstream closed
                     } finally {
-                        closeSession(key)
+                        closeTcpSession(key)
                     }
                 }
             }
@@ -533,6 +720,8 @@ class PacketMonitorVpnService : VpnService() {
         }
 
         val session = tcpSessions[key] ?: return
+        session.lastActiveMs = System.currentTimeMillis()
+
         if (packet.isRst || packet.isFin) {
             if (packet.isFin) {
                 val ack = PacketParser.buildIpv4TcpPacket(
@@ -541,20 +730,35 @@ class PacketMonitorVpnService : VpnService() {
                     srcPort = session.dstPort,
                     dstPort = session.clientPort,
                     seq = session.serverSeq.get(),
-                    ack = packet.tcpSeq + 1L,
+                    ack = packet.tcpSeq + packet.payloadLength + 1L,
                     flags = TCP_FIN or TCP_ACK,
                 )
                 writeToTun(outStream, ack)
             }
-            closeSession(key)
+            closeTcpSession(key)
             return
         }
 
         if (packet.payloadLength > 0) {
+            val expectedSeq = session.clientNextSeq.get()
+            // Ignore retransmitted already-acknowledged payload segments
+            if (packet.tcpSeq < expectedSeq && expectedSeq - packet.tcpSeq < 65536L) {
+                val ackPkt = PacketParser.buildIpv4TcpPacket(
+                    srcIpBytes = session.dstIpBytes,
+                    dstIpBytes = session.clientIpBytes,
+                    srcPort = session.dstPort,
+                    dstPort = session.clientPort,
+                    seq = session.serverSeq.get(),
+                    ack = expectedSeq,
+                    flags = TCP_ACK,
+                )
+                writeToTun(outStream, ackPkt)
+                return
+            }
+
             val payloadBytes = raw.copyOfRange(packet.payloadOffset, packet.payloadOffset + packet.payloadLength)
             session.clientNextSeq.set(packet.tcpSeq + packet.payloadLength)
 
-            // Inspect first outbound application payload for TLS SNI / HTTP Host + URL
             if (session.inspectedFirstPayload.compareAndSet(false, true)) {
                 val domain = packet.bestDomain.ifBlank { session.domain }
                 val urlOrPath = packet.extractedHttpUrl ?: domain.ifBlank { session.dstIp }
@@ -614,7 +818,7 @@ class PacketMonitorVpnService : VpnService() {
                         flags = TCP_RST or TCP_ACK,
                     )
                     writeToTun(outStream, rst)
-                    closeSession(key)
+                    closeTcpSession(key)
                     if (!blocked) {
                         serviceScope.launch {
                             repository.addRule(
@@ -628,9 +832,7 @@ class PacketMonitorVpnService : VpnService() {
                     }
                 }
 
-                if (!settings.monitorTlsSni && protocol == "TLS") {
-                    // User turned off TLS SNI logging; still forward packet
-                } else {
+                if (settings.monitorTlsSni || protocol != "TLS") {
                     logAndMaybeAlert(
                         app = session.app,
                         domain = domain,
@@ -651,7 +853,9 @@ class PacketMonitorVpnService : VpnService() {
                 if (shouldAutoBlock) return
             }
 
-            // Send TCP ACK back to client app and forward bytes to upstream socket
+            // Enqueue in strict FIFO order for the dedicated writer coroutine
+            session.outboundQueue.trySend(payloadBytes)
+
             val ackPkt = PacketParser.buildIpv4TcpPacket(
                 srcIpBytes = session.dstIpBytes,
                 dstIpBytes = session.clientIpBytes,
@@ -662,20 +866,6 @@ class PacketMonitorVpnService : VpnService() {
                 flags = TCP_ACK,
             )
             writeToTun(outStream, ackPkt)
-
-            serviceScope.launch {
-                runCatching {
-                    session.channel.write(ByteBuffer.wrap(payloadBytes))
-                    repository.recordLiveAppBytes(
-                        app = session.app,
-                        rxDelta = 0L,
-                        txDelta = payloadBytes.size.toLong(),
-                        domain = session.domain.ifBlank { session.dstIp },
-                    )
-                }.onFailure {
-                    closeSession(key)
-                }
-            }
         }
     }
 
@@ -740,9 +930,6 @@ class PacketMonitorVpnService : VpnService() {
         }
     }
 
-    /**
-     * Lightweight extractor for IPv4 A records inside a DNS response packet.
-     */
     private fun extractDnsAnswerIps(buf: ByteArray, length: Int): List<String> {
         if (length < 12) return emptyList()
         val qdCount = PacketParser.readUInt16(buf, 4)
@@ -750,7 +937,6 @@ class PacketMonitorVpnService : VpnService() {
         if (anCount <= 0) return emptyList()
         val ips = mutableListOf<String>()
         var pos = 12
-        // Skip questions
         repeat(qdCount) {
             while (pos < length) {
                 val len = buf[pos].toInt() and 0xFF
@@ -764,9 +950,8 @@ class PacketMonitorVpnService : VpnService() {
                 }
                 pos += 1 + len
             }
-            pos += 4 // QTYPE + QCLASS
+            pos += 4
         }
-        // Read answers
         repeat(anCount) {
             if (pos >= length) return ips
             while (pos < length) {
@@ -800,26 +985,39 @@ class PacketMonitorVpnService : VpnService() {
         }
     }
 
-    private fun closeSession(key: String) {
+    private fun closeTcpSession(key: String) {
         val s = tcpSessions.remove(key) ?: return
         s.closed = true
+        s.outboundQueue.close()
         s.readerJob?.cancel()
-        runCatching { s.channel.close() }
+        s.writerJob?.cancel()
+        runCatching { s.channel?.close() }
+    }
+
+    private fun closeUdpSession(key: String) {
+        val s = udpSessions.remove(key) ?: return
+        s.closed = true
+        s.readerJob?.cancel()
+        runCatching { s.socket.close() }
     }
 
     private fun closeAllSessions() {
-        tcpSessions.keys.toList().forEach { closeSession(it) }
+        tcpSessions.keys.toList().forEach { closeTcpSession(it) }
+        udpSessions.keys.toList().forEach { closeUdpSession(it) }
     }
 
-    private fun stopVpn() {
+    private fun stopVpn(removeForeground: Boolean = true) {
         isRunning.set(false)
         tunnelJob?.cancel()
         notifJob?.cancel()
+        cleanupJob?.cancel()
         closeAllSessions()
         runCatching { vpnInterface?.close() }
         vpnInterface = null
         repository.setVpnRunning(false)
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        if (removeForeground) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        }
     }
 
     override fun onRevoke() {
@@ -837,9 +1035,12 @@ class PacketMonitorVpnService : VpnService() {
     companion object {
         private const val TAG = "PacketMonitorVpn"
         private const val VPN_ADDRESS = "10.8.0.2"
-        private const val PRIMARY_DNS = "8.8.8.8"
-        private const val SECONDARY_DNS = "1.1.1.1"
+        private const val VIRTUAL_DNS_IP = "10.8.0.1"
+        private const val DEFAULT_DNS_PRIMARY = "8.8.8.8"
+        private const val DEFAULT_DNS_SECONDARY = "1.1.1.1"
         private const val ALERT_COOLDOWN_MS = 25_000L
+        private const val UDP_IDLE_TIMEOUT_MS = 45_000L
+        private const val TCP_IDLE_TIMEOUT_MS = 120_000L
 
         private const val TCP_FIN = 0x01
         private const val TCP_SYN = 0x02
@@ -849,10 +1050,22 @@ class PacketMonitorVpnService : VpnService() {
 
         const val ACTION_START = "com.example.vpn.START"
         const val ACTION_STOP = "com.example.vpn.STOP"
+        const val ACTION_RESTART = "com.example.vpn.RESTART"
 
         fun start(context: Context) {
             val intent = Intent(context, PacketMonitorVpnService::class.java).apply {
                 action = ACTION_START
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
+
+        fun restart(context: Context) {
+            val intent = Intent(context, PacketMonitorVpnService::class.java).apply {
+                action = ACTION_RESTART
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)

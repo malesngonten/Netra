@@ -137,9 +137,9 @@ fun DashboardScreen(
                         )
                         Text(
                             text = if (isVpnRunning) {
-                                "Inspeksi paket VPN aktif • ${settings.blockMode.label}"
+                                "${settings.vpnInspectMode.shortLabel} aktif • ${settings.blockMode.label}"
                             } else {
-                                "Pemantauan bandwidth aktif • VPN siaga"
+                                "Bandwidth aktif • Mode siap: ${settings.vpnInspectMode.shortLabel}"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = if (isVpnRunning) CyberEmerald else CyberTextSecondary,

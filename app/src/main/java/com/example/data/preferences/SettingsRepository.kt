@@ -12,6 +12,8 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.example.data.model.BlockMode
 import com.example.data.model.MonitorSettings
 import com.example.data.model.SensitivityLevel
+import com.example.data.model.VpnInspectMode
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -23,6 +25,8 @@ class SettingsRepository(private val context: Context) {
 
     private object Keys {
         val BLOCK_MODE = stringPreferencesKey("block_mode")
+        val VPN_INSPECT_MODE = stringPreferencesKey("vpn_inspect_mode")
+        val BYPASSED_APPS = stringSetPreferencesKey("bypassed_apps")
         val SENSITIVITY = stringPreferencesKey("sensitivity")
         val UPLOAD_SPIKE_KBPS = intPreferencesKey("upload_spike_kbps")
         val INSTANT_ALERTS = booleanPreferencesKey("instant_alerts")
@@ -45,6 +49,10 @@ class SettingsRepository(private val context: Context) {
             blockMode = prefs[Keys.BLOCK_MODE]
                 ?.let { runCatching { BlockMode.valueOf(it) }.getOrNull() }
                 ?: BlockMode.ASK_APPROVAL,
+            vpnInspectMode = prefs[Keys.VPN_INSPECT_MODE]
+                ?.let { runCatching { VpnInspectMode.valueOf(it) }.getOrNull() }
+                ?: VpnInspectMode.DNS_ONLY,
+            bypassedApps = prefs[Keys.BYPASSED_APPS] ?: MonitorSettings.DEFAULT_BYPASSED_APPS,
             sensitivity = prefs[Keys.SENSITIVITY]
                 ?.let { runCatching { SensitivityLevel.valueOf(it) }.getOrNull() }
                 ?: SensitivityLevel.BALANCED,
@@ -123,5 +131,17 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setLastKnownCommitSha(sha: String) {
         context.monitorDataStore.edit { it[Keys.LAST_KNOWN_COMMIT_SHA] = sha }
+    }
+
+    suspend fun setVpnInspectMode(mode: VpnInspectMode) {
+        context.monitorDataStore.edit { it[Keys.VPN_INSPECT_MODE] = mode.name }
+    }
+
+    suspend fun toggleBypassApp(packageName: String, bypass: Boolean) {
+        context.monitorDataStore.edit { prefs ->
+            val current = (prefs[Keys.BYPASSED_APPS] ?: MonitorSettings.DEFAULT_BYPASSED_APPS).toMutableSet()
+            if (bypass) current.add(packageName) else current.remove(packageName)
+            prefs[Keys.BYPASSED_APPS] = current
+        }
     }
 }
